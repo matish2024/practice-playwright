@@ -1,0 +1,247 @@
+# Playwright Hub execution workflow
+# Generated for this repository. Commit it as .github/workflows/<name>.yml on the
+# branches you want to test. Playwright Hub triggers it via workflow_dispatch.
+#
+# Per-environment values: set the base URL, variables and secrets on the
+# project's Environments tab in Playwright Hub. Before each run the hub syncs
+# them to the GitHub Environment with the same key (e.g. "qa"), and the
+# "Load environment configuration" step exports exactly those names to the
+# tests (secrets stay masked in logs). Values you add directly in GitHub's
+# Environment settings work too: reference them in the "Run Playwright" env.
+
+name: Playwright Hub
+run-name: "Playwright Hub run ${{ inputs.run_id }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "Playwright Hub run ID"
+        required: true
+        type: string
+      commit_sha:
+        description: "Commit SHA to test (defaults to branch HEAD)"
+        required: false
+        type: string
+        default: ""
+      environment:
+        description: "Environment key"
+        required: false
+        type: string
+        default: "qa"
+      browser:
+        description: "Browser to install"
+        required: false
+        type: string
+        default: "chromium"
+      project:
+        description: "Playwright project(s), comma-separated"
+        required: false
+        type: string
+        default: ""
+      mode:
+        description: "all | file | tag | failed | projects"
+        required: false
+        type: string
+        default: "all"
+      test_path:
+        description: "Test file(s)/directory, space-separated"
+        required: false
+        type: string
+        default: ""
+      grep:
+        description: "Grep / tag filter"
+        required: false
+        type: string
+        default: ""
+      workers:
+        description: "Workers"
+        required: false
+        type: string
+        default: "2"
+      retries:
+        description: "Retries"
+        required: false
+        type: string
+        default: "0"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: playwright-hub-${{ inputs.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  playwright:
+    name: Playwright tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment: ${{ inputs.environment }}
+    defaults:
+      run:
+        working-directory: "."
+    env:
+      CI: "true"
+      HUB_RUN_ID: ${{ inputs.run_id }}
+      HUB_COMMIT_SHA: ${{ inputs.commit_sha }}
+      HUB_ENVIRONMENT: ${{ inputs.environment }}
+      HUB_BROWSER: ${{ inputs.browser }}
+      HUB_PROJECT: ${{ inputs.project }}
+      HUB_MODE: ${{ inputs.mode }}
+      HUB_TEST_PATH: ${{ inputs.test_path }}
+      HUB_GREP: ${{ inputs.grep }}
+      HUB_WORKERS: ${{ inputs.workers }}
+      HUB_RETRIES: ${{ inputs.retries }}
+      BASE_URL: ${{ vars.BASE_URL }}
+
+    steps:
+      - name: Validate inputs
+        shell: bash
+        working-directory: .
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          [[ "$HUB_RUN_ID" =~ ^[A-Za-z0-9_-]{1,64}$ ]] || fail "Invalid run_id"
+          [[ -z "$HUB_COMMIT_SHA" || "$HUB_COMMIT_SHA" =~ ^[0-9a-f]{7,40}$ ]] || fail "Invalid commit_sha"
+          [[ "$HUB_ENVIRONMENT" =~ ^[a-z0-9-]{1,32}$ ]] || fail "Invalid environment"
+          [[ -z "$HUB_BROWSER" || "$HUB_BROWSER" =~ ^(chromium|firefox|webkit)$ ]] || fail "Invalid browser"
+          [[ "$HUB_MODE" =~ ^(all|file|tag|failed|projects)$ ]] || fail "Invalid mode"
+          [[ "$HUB_WORKERS" =~ ^[0-9]{1,2}$ && "$HUB_WORKERS" -ge 1 && "$HUB_WORKERS" -le 32 ]] || fail "Invalid workers"
+          [[ "$HUB_RETRIES" =~ ^[0-5]$ ]] || fail "Invalid retries"
+          [[ -z "$HUB_PROJECT" || "$HUB_PROJECT" =~ ^[A-Za-z0-9\ ._,:@/-]{1,200}$ ]] || fail "Invalid project"
+          [[ -z "$HUB_TEST_PATH" || "$HUB_TEST_PATH" =~ ^[A-Za-z0-9\ ._/@-]{1,2000}$ ]] || fail "Invalid test_path"
+          [[ "$HUB_TEST_PATH" != *".."* ]] || fail "test_path must not contain '..'"
+          [[ ${#HUB_GREP} -le 500 ]] || fail "grep too long"
+
+      - name: Check out code
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.commit_sha || github.ref }}
+          persist-credentials: false
+
+      - name: Resolve commit
+        id: commit
+        shell: bash
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: "package-lock.json"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install Playwright browsers
+        shell: bash
+        run: |
+          if [[ "$HUB_MODE" == "projects" || -z "$HUB_BROWSER" ]]; then
+            npx playwright install --with-deps
+          else
+            npx playwright install --with-deps "$HUB_BROWSER"
+          fi
+
+      - name: Load environment configuration
+        shell: bash
+        env:
+          HUB_KEYS: ${{ vars.PLAYWRIGHT_HUB_KEYS }}
+          HUB_VARS_JSON: ${{ toJSON(vars) }}
+          HUB_SECRETS_JSON: ${{ toJSON(secrets) }}
+        run: |
+          node - <<'HUB_EOF'
+          // Exports only the names Playwright Hub manages (PLAYWRIGHT_HUB_KEYS), never other repo secrets.
+          const fs = require("fs");
+          const crypto = require("crypto");
+          const keys = (process.env.HUB_KEYS || "").split(",").map((s) => s.trim()).filter((k) => /^[A-Z_][A-Z0-9_]*$/.test(k));
+          const vars = JSON.parse(process.env.HUB_VARS_JSON || "{}");
+          const secrets = JSON.parse(process.env.HUB_SECRETS_JSON || "{}");
+          const lines = [];
+          for (const k of keys) {
+            const isSecret = Object.prototype.hasOwnProperty.call(secrets, k);
+            const v = isSecret ? secrets[k] : vars[k];
+            if (v === undefined) continue;
+            if (isSecret) for (const part of String(v).split(/\r?\n/)) if (part) console.log("::add-mask::" + part);
+            const d = "HUB_" + crypto.randomBytes(16).toString("hex");
+            lines.push(k + "<<" + d, String(v), d);
+          }
+          if (lines.length) fs.appendFileSync(process.env.GITHUB_ENV, lines.join("\n") + "\n");
+          console.log("Loaded " + lines.length / 3 + " variable(s) from Playwright Hub");
+          HUB_EOF
+
+      - name: Run Playwright
+        id: tests
+        shell: bash
+        env:
+          PLAYWRIGHT_JSON_OUTPUT_NAME: hub-results/results.json
+          PLAYWRIGHT_HTML_OUTPUT_DIR: hub-results/html-report
+          PLAYWRIGHT_HTML_REPORT: hub-results/html-report
+          PLAYWRIGHT_HTML_OPEN: never
+          # Add environment secrets your tests need here, e.g.:
+          # TEST_USER_PASSWORD: ${{ secrets.TEST_USER_PASSWORD }}
+        run: |
+          set +e
+          mkdir -p hub-results
+          args=(--reporter=list,json,html --workers="$HUB_WORKERS" --retries="$HUB_RETRIES" --output=hub-results/test-results)
+          if [[ -n "$HUB_PROJECT" ]]; then
+            IFS=',' read -ra projects <<< "$HUB_PROJECT"
+            for p in "${projects[@]}"; do args+=("--project=${p# }"); done
+          fi
+          if [[ -n "$HUB_TEST_PATH" ]]; then
+            read -ra paths <<< "$HUB_TEST_PATH"
+            args+=("${paths[@]}")
+          fi
+          if [[ -n "$HUB_GREP" ]]; then args+=(--grep "$HUB_GREP"); fi
+          date -u +%Y-%m-%dT%H:%M:%SZ > hub-results/.started
+          npx playwright test "${args[@]}"
+          code=$?
+          echo "exit_code=$code" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Write run metadata
+        if: always()
+        shell: bash
+        env:
+          HUB_RESOLVED_SHA: ${{ steps.commit.outputs.sha }}
+          HUB_EXIT_CODE: ${{ steps.tests.outputs.exit_code }}
+        run: |
+          mkdir -p hub-results
+          jq -n \
+            --arg runId "$HUB_RUN_ID" \
+            --arg commitSha "$HUB_RESOLVED_SHA" \
+            --arg ref "$GITHUB_REF_NAME" \
+            --arg exitCode "$HUB_EXIT_CODE" \
+            --arg githubRunId "$GITHUB_RUN_ID" \
+            --arg githubRunAttempt "$GITHUB_RUN_ATTEMPT" \
+            --arg startedAt "$(cat hub-results/.started 2>/dev/null || true)" \
+            --arg finishedAt "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --arg playwrightVersion "$(npx playwright --version 2>/dev/null || true)" \
+            --arg nodeVersion "$(node --version)" \
+            --arg resultsDir "$PWD/hub-results" \
+            '{runId:$runId, commitSha:$commitSha, ref:$ref, exitCode:$exitCode, githubRunId:$githubRunId,
+              githubRunAttempt:$githubRunAttempt, startedAt:$startedAt, finishedAt:$finishedAt,
+              playwrightVersion:$playwrightVersion, nodeVersion:$nodeVersion, resultsDir:$resultsDir,
+              testsExecuted:($exitCode != "")}' \
+            > hub-results/metadata.json
+
+      - name: Upload Playwright Hub results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-hub-${{ inputs.run_id }}
+          path: hub-results
+          retention-days: 7
+          if-no-files-found: warn
+
+      - name: Report test outcome
+        if: always() && steps.tests.outputs.exit_code != ''
+        shell: bash
+        env:
+          HUB_EXIT_CODE: ${{ steps.tests.outputs.exit_code }}
+        run: |
+          if [[ "$HUB_EXIT_CODE" != "0" ]]; then
+            echo "::error::Playwright tests failed (exit code $HUB_EXIT_CODE)"
+            exit 1
+          fi
